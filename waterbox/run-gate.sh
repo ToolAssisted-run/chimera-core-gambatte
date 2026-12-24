@@ -376,6 +376,152 @@ nat lsgb lsgb --frames 1
 check "refused:link" "a Game Boy Link machine with a game missing is refused and names the player, and a Super Game Boy cannot be linked" \
 	sh -c "grep -q 'Init failed.*error.no_file_player[^a-z]2' '$work/lone.out' '$work/lone.err' && grep -q 'Init failed.*error.sgb_link' '$work/lsgb.out' '$work/lsgb.err'"
 
+# ------------------------------------------------- the trace and the registers
+# The harness drains the trace every frame as the engine does. The sandbox
+# trace must be the native trace byte for byte, every line's OP bytes the
+# ROM's own bytes at that PC, and tracing must not change the run.
+nat trav t --frames 10 --trace-from 5 --trace-frames 2 --trace-out "$work/trav.txt"
+nat trav0 t --frames 10 --trace-from 20 --trace-out "$work/trav0.txt"
+check "trace:available" "the trace exports answer (header '$(grep '^trace-header' "$work/trav.out" | cut -d' ' -f2-)'); tracing on for frames 5-6 leaves lines in the buffer ($(grep '^trace lines' "$work/trav.out")), and a window that never opens leaves it empty ($(grep '^trace lines' "$work/trav0.out"))" \
+	sh -c "[ -s '$work/trav.txt' ] && [ ! -s '$work/trav0.txt' ] && grep -q '^trace-header .' '$work/trav.out' && grep -q '^trace lines [1-9]' '$work/trav.out' && grep -q '^trace lines 0 overflow 0' '$work/trav0.out'"
+
+nat trln t --frames 70 --trace-from 51 --trace-frames 10 --trace-out "$work/trln.txt"
+box trlnb t --frames 70 --trace-from 51 --trace-frames 10 --trace-out "$work/trln-box.txt"
+trln_ok="$(python3 "$root/tests/check-trace.py" "$work/trln.txt" "$progs/testprog.gb")"
+check "trace:lines" "10 traced frames: $(wc -l < "$work/trln.txt") lines, every one 'PC:.... OP:..' with its operand bytes and the decoded instruction beside them, a tab, then 'AF:.... BC:.... DE:.... HL:.... SP:.... LY:..'; tests/check-trace.py (its own decoder) finds the OP bytes are the ROM's own at that PC and every mnemonic its decoding of them ($trln_ok); the sandbox trace is the native one word for word" \
+	sh -c "cmp -s '$work/trln.txt' '$work/trln-box.txt' && [ '$trln_ok' = ok ] && [ \"\$(wc -l < '$work/trln.txt')\" -ge 10000 ]"
+
+nat detr0 t --frames 600 --report 10 --press 0:100:20 --dump-registers --dump-domain WRAM "$work/detr0.wram"
+nat detr1 t --frames 600 --report 10 --press 0:100:20 --dump-registers --dump-domain WRAM "$work/detr1.wram" --trace-out "$work/detr.txt" --trace-from 50 --trace-frames 11
+box detr1b t --frames 600 --report 10 --press 0:100:20 --dump-registers --trace-out "$work/detr-box.txt" --trace-from 50 --trace-frames 11
+for n in detr0 detr1 detr1b; do stream "$work/$n.out" > "$work/$n.stream"; grep -E '^(registers|register)' "$work/$n.out" > "$work/$n.regs"; done
+check "trace:determinism" "600 frames with Up pressed, tracing on for frames 50-60 against off: the same $(wc -l < "$work/detr0.stream") digests of memory, picture and sound, the same WRAM, and the same registers and executed cycles, native and sandbox" \
+	sh -c "cmp -s '$work/detr0.stream' '$work/detr1.stream' && cmp -s '$work/detr0.stream' '$work/detr1b.stream' && cmp -s '$work/detr0.wram' '$work/detr1.wram' && cmp -s '$work/detr0.regs' '$work/detr1.regs' && cmp -s '$work/detr0.regs' '$work/detr1b.regs' && cmp -s '$work/detr.txt' '$work/detr-box.txt'"
+
+nat ovf l4 --frames 12 --trace-frames 10 --trace-hold --trace-out "$work/ovf.txt"
+nat ovf2 l4 --frames 12 --trace-frames 10 --trace-out "$work/ovf2.txt"
+ovf_held="$(grep '^trace lines' "$work/ovf.out")"; ovf_free="$(grep '^trace lines' "$work/ovf2.out")"
+ovf_held_n="$(echo "$ovf_held" | awk '{print $3}')"; ovf_free_n="$(echo "$ovf_free" | awk '{print $3}')"
+check "trace:overflow" "a LINK4 machine traced 10 frames without a drain: the 8 MiB buffer fills and keeps what fits ($(wc -c < "$work/ovf.txt") bytes, $ovf_held) with the overflow flag set; drained every frame the same tracing does not overflow ($ovf_free)" \
+	sh -c "echo '$ovf_held' | grep -q 'overflow 1' && echo '$ovf_free' | grep -q 'overflow 0' && [ \"\$(wc -c < '$work/ovf.txt')\" -le 8388608 ] && [ '$ovf_free_n' -gt '$ovf_held_n' ]"
+
+nat trld0 t --frames 60 --trace-out "$work/trld0.txt"
+box trld1 t --frames 60 --session --trace-out "$work/trld1.txt"
+check "trace:load" "a state saved at frame 30 and loaded into a new sandbox: tracing goes on in the new machine (the buffer and its counters are in no state) and the trace is the uninterrupted run's ($(wc -l < "$work/trld1.txt") lines)" \
+	sh -c "cmp -s '$work/trld0.txt' '$work/trld1.txt' && grep -q '^trace lines [1-9]' '$work/trld1.out'"
+
+nat trlk l2 --frames 40 --trace-from 11 --trace-frames 5 --trace-out "$work/trlk.txt"
+box trlkb l2 --frames 40 --trace-from 11 --trace-frames 5 --trace-out "$work/trlk-box.txt"
+trlk_ok="$(python3 "$root/tests/check-trace.py" "$work/trlk.txt" "$progs/master.gb" "$progs/slave.gb")"
+check "trace:link" "two linked Game Boys traced 5 frames: $(grep -c '^P1 ' "$work/trlk.txt") lines prefixed P1 and $(grep -c '^P2 ' "$work/trlk.txt") P2, each line's OP bytes its own ROM's at that PC and its mnemonic that ROM's decoding ($trlk_ok); the sandbox trace is the same" \
+	sh -c "cmp -s '$work/trlk.txt' '$work/trlk-box.txt' && [ '$trlk_ok' = ok ]"
+
+nat rgr t --frames 60 --dump-registers
+box rgrb t --frames 60 --dump-registers
+grep -E '^(registers|register)' "$work/rgr.out" > "$work/rgr.regs"
+grep -E '^(registers|register)' "$work/rgrb.out" > "$work/rgrb.regs"
+rgr_sp="$(grep "^register 8 " "$work/rgr.out" | awk '{print $5}')"
+rgr_de="$(grep "^register 4 " "$work/rgr.out" | awk '{print $5}')"
+rgr_pc="$(grep "^register 9 " "$work/rgr.out" | awk '{print $5}')"
+check "registers:read" "after 60 frames, native and sandbox the same registers: SP is $rgr_sp (the program's 0xFFFE, never changed), DE is $rgr_de (its power-on 0x00D8, never written by the program), PC is $rgr_pc, inside the program" \
+	sh -c "[ '$rgr_sp' = 65534 ] && [ '$rgr_de' = 216 ] && [ '$rgr_pc' -ge 336 ] && [ '$rgr_pc' -lt 16384 ] && cmp -s '$work/rgr.regs' '$work/rgrb.regs' && grep -q '^registers 10 ' '$work/rgr.out'"
+
+nat wrw0 t --frames 60 --dump-domain WRAM "$work/wrw0.wram"
+nat wrw1 t --frames 60 --dump-domain WRAM "$work/wrw1.wram" --set-register 9:0x150:30
+box wrw1b t --frames 60 --dump-domain WRAM "$work/wrw1-box.wram" --set-register 9:0x150:30
+nat wrw2 t --frames 60 --dump-registers --set-register 8:0xFF00:30
+check "registers:write" "PC written to the program's start (0x150) at frame 30: the program starts again there (its frame count is $(r "$work/wrw1.wram" frames) against $(r "$work/wrw0.wram" frames) without), in the sandbox too; SP written to 0xFF00 at frame 30 is still 0xFF00 at frame 60 (the program never writes SP)" \
+	sh -c "[ '$(r "$work/wrw1.wram" frames)' -lt '$(r "$work/wrw0.wram" frames)' ] && cmp -s '$work/wrw1.wram' '$work/wrw1-box.wram' && grep -q \"^register 8 'SP' 16 65280\" '$work/wrw2.out'"
+
+nat cyc t --frames 600 --report 600 --dump-registers
+cyc_n="$(grep '^registers' "$work/cyc.out" | awk '{print $4}')"
+check "registers:cycles" "600 frames advance the executed-cycle count to $cyc_n (600 x 70,224 = 42134400; the first frame is cut short where the machine starts)" \
+	sh -c "[ '$cyc_n' -gt 42064176 ] && [ '$cyc_n' -le 42134400 ]"
+
+# ------------------------------------------------- breakpoints and watchpoints
+# Address hits through libgambatte's callbacks (docs/TRACING-PLAN.md, M6a):
+# the value reported is 0 and the size 1, because the callbacks carry only
+# the address. The harness counts hits as the engine would, each watch in
+# its own line, in both flavors.
+whits() { grep '^memcb-watch' "$1" | sed 's/.*hits=\([0-9]*\).*/\1/'; }
+nat wex t --frames 60 --memcb-scopes
+box wex-box t --frames 60 --memcb-scopes
+nat wex0 t --frames 60
+nat wexl l2 --frames 1 --memcb-scopes
+for n in wex wex-box wex0; do stream "$work/$n.out" > "$work/$n.stream"; done
+check "watch:exports" "the scopes answer: 'System Bus' on one console, one a Game Boy on a link machine (P1, P2 for LINK2), replaceable 6 (reads and writes may be answered with a replacement byte); a run with the callback handed over but no watch added prints the plain run's digests and no hit, native and sandbox" \
+	sh -c "grep -q '^memcb-scope 0 System Bus' '$work/wex.out' && grep -q '^memcb-scope 0 System Bus' '$work/wex-box.out' && grep -q '^memcb-replaceable 6' '$work/wex.out' && grep -q '^memcb hits 0' '$work/wex.out' && grep -q '^memcb-scope 0 P1 System Bus' '$work/wexl.out' && grep -q '^memcb-scope 1 P2 System Bus' '$work/wexl.out' && cmp -s '$work/wex.stream' '$work/wex0.stream' && cmp -s '$work/wex-box.stream' '$work/wex0.stream'"
+
+nat wexe t --frames 60 --dump-domain WRAM "$work/wexe.wram" --memwatch exec:0:0x150
+nat wexe0 t --frames 60 --dump-domain WRAM "$work/wexe0.wram" --memwatch exec:0:0x152
+box wexe-box t --frames 60 --memwatch exec:0:0x150
+check "watch:execute" "an execute watch on 0150 (the program's start, run once): exactly one hit, kind 0, in the sandbox too, and the run's memory is the byte-away watch's (0152, mid-instruction, never fetched: no hit)" \
+	sh -c "grep -q '^memcb-watch kind=0 scope=0 addr=150 hits=1 value=0' '$work/wexe.out' && grep -q '^memcb-watch kind=0 scope=0 addr=152 hits=0' '$work/wexe0.out' && grep -q '^memcb-watch kind=0 scope=0 addr=150 hits=1 value=0' '$work/wexe-box.out' && cmp -s '$work/wexe.wram' '$work/wexe0.wram'"
+
+nat wxrw t --frames 60 --memwatch read:0:0xC000 --memwatch write:0:0xC002 --memwatch read:0:0x150 --memwatch exec:0:0x150
+check "watch:read-write" "a read watch on C000 (read every frame) and a write watch on C002 (the frame counter, written once a frame: $(whits "$work/wxrw.out" | sed -n 2p) hits in 60) both fire with value 0 as documented; a read watch on 0150 does not fire for its opcode fetch, where the execute watch on the same address does (once)" \
+	sh -c "grep -Eq '^memcb-watch kind=1 scope=0 addr=c000 hits=[1-9][0-9]* value=0' '$work/wxrw.out' && grep -Eq '^memcb-watch kind=2 scope=0 addr=c002 hits=60 value=0' '$work/wxrw.out' && grep -Eq '^memcb-watch kind=1 scope=0 addr=150 hits=0( value=0)?' '$work/wxrw.out' && grep -Eq '^memcb-watch kind=0 scope=0 addr=150 hits=1 value=0' '$work/wxrw.out'"
+
+nat wld t --frames 60 --memwatch exec:0:0x1A1
+box wld-box t --frames 60 --memwatch exec:0:0x1A1
+box wld-rr t --frames 60 --memwatch exec:0:0x1A1 --rerecord
+box wld-ss t --frames 60 --memwatch exec:0:0x1A1 --session
+nat wld30 t --frames 30 --memwatch exec:0:0x1A1
+check "watch:load" "a watch on the loop head 01A1: a state saved and loaded every frame (rerecord) and the sandbox count them all ($(whits "$work/wld.out") hits in 60 frames, native and sandbox the same); in a new sandbox half way the invisible table is gone with the old machine, and the count stops at the swap ($(whits "$work/wld-ss.out"), the 30-frame run's count)" \
+	sh -c "[ '$(whits "$work/wld-box.out")' = '$(whits "$work/wld.out")' ] && [ '$(whits "$work/wld-rr.out")' = '$(whits "$work/wld.out")' ] && [ '$(whits "$work/wld-ss.out")' = '$(whits "$work/wld30.out")' ] && [ '$(whits "$work/wld-ss.out")' -lt '$(whits "$work/wld.out")' ]"
+
+nat wfull t --frames 5 --memwatch-fill exec:0:65:0x2000 --memwatch-remove exec:0:0x2000:1 --memwatch exec:0:0x3000:2
+check "watch:full" "the table holds 64 a kind and scope: of 65 fills exactly one is refused (the 65th, printed), removing one at frame 1 makes room, and the refill at frame 2 is taken ($(grep -c 'memcb-add' "$work/wfull.out") adds)" \
+	sh -c "[ \"\$(grep -c 'memcb-add .* = 0' '$work/wfull.out')\" = 1 ] && [ \"\$(grep -c 'memcb-add .* = 1' '$work/wfull.out')\" = 65 ]"
+
+nat wany t --frames 10 --trace-out "$work/wany.txt" --memwatch exec:0:any
+nat wany5 t --frames 5 --trace-out "$work/wany5.txt"
+nat wanyr t --frames 10 --memwatch exec:0:any --memwatch-remove exec:0:any:6
+wany_hits="$(grep '^memcb hits' "$work/wany.out" | awk '{print $3}')"
+wanyr_hits="$(grep '^memcb hits' "$work/wanyr.out" | awk '{print $3}')"
+check "watch:any" "an any-address execute watch: one hit an instruction ($wany_hits hits = $(wc -l < "$work/wany.txt") traced lines in 10 frames), and removed at frame 6 it stops ($wanyr_hits = the 5-frame trace's $(wc -l < "$work/wany5.txt"))" \
+	sh -c "[ '$wany_hits' = \"\$(wc -l < '$work/wany.txt')\" ] && [ '$wanyr_hits' = \"\$(wc -l < '$work/wany5.txt')\" ]"
+
+nat wdet0 t --frames 300 --report 10 --press 0:100:20 --dump-domain WRAM "$work/wdet0.wram"
+nat wdet t --frames 300 --report 10 --press 0:100:20 --dump-domain WRAM "$work/wdet.wram" --memwatch read:0:0xC000 --memwatch write:0:0xC002 --memwatch exec:0:0x150
+box wdet-box t --frames 300 --report 10 --press 0:100:20 --memwatch read:0:0xC000 --memwatch write:0:0xC002 --memwatch exec:0:0x150
+for n in wdet0 wdet wdet-box; do stream "$work/$n.out" > "$work/$n.stream"; done
+check "watch:determinism" "300 frames with presses, watched (read C000, write C002, execute 0150: $(grep '^memcb hits' "$work/wdet.out" | awk '{print $3}') hits) against unwatched: the same digests and WRAM, native and sandbox - the callbacks change no byte" \
+	sh -c "cmp -s '$work/wdet0.stream' '$work/wdet.stream' && cmp -s '$work/wdet0.stream' '$work/wdet-box.stream' && cmp -s '$work/wdet0.wram' '$work/wdet.wram' && grep -Eq '^memcb hits [1-9]' '$work/wdet-box.out'"
+
+# M6b: the value itself, and answering with a replacement. The patch
+# (patches/0001-memory-callback-value) widens libgambatte's callback to
+# carry the byte and a replacement slot; GetMemoryCallbackReplaceable
+# offers bits 1 and 2.
+nat wval t --frames 120 --press 7:60:200 --memwatch write:0:0xC002 --memwatch read:0:0xC001
+box wval-box t --frames 120 --press 7:60:200 --memwatch write:0:0xC002 --memwatch read:0:0xC001
+check "watch:value" "hits carry the access's byte: the C002 writes run from the zeroing write (value=0) to 119 at frame 120, and the C001 reads go from 0 to 1 once A is held (value=0 last=1), native and sandbox" \
+	sh -c "grep -Eq '^memcb-watch kind=2 scope=0 addr=c002 hits=[0-9]+ value=0 last=119' '$work/wval.out' && grep -Eq '^memcb-watch kind=1 scope=0 addr=c001 hits=[0-9]+ value=0 last=1' '$work/wval.out' && grep -Eq '^memcb-watch kind=2 scope=0 addr=c002 hits=[0-9]+ value=0 last=119' '$work/wval-box.out' && grep -Eq '^memcb-watch kind=1 scope=0 addr=c001 hits=[0-9]+ value=0 last=1' '$work/wval-box.out'"
+
+nat wrw2c t --frames 60 --dump-domain WRAM "$work/wrw2c.wram"
+nat wrw2 t --frames 60 --dump-domain WRAM "$work/wrw2.wram" --memwatch write:0:0xC002 --memreplace write:0:0xC002:0
+box wrw2-box t --frames 60 --dump-domain WRAM "$work/wrw2-box.wram" --memwatch write:0:0xC002 --memreplace write:0:0xC002:0
+check "watch:replace-write" "every C002 write answered with 0: the frame count in WRAM never lands ($(r "$work/wrw2.wram" frames) against the control's $(r "$work/wrw2c.wram" frames)), sandbox the same, while the hits still report the values the machine tried to write (value=0 last=1: each increment reads back the replaced 0 and tries to write 1)" \
+	sh -c "[ '$(r "$work/wrw2.wram" frames)' = 0 ] && [ '$(r "$work/wrw2c.wram" frames)' = 59 ] && cmp -s '$work/wrw2.wram' '$work/wrw2-box.wram' && grep -Eq '^memcb-watch kind=2 scope=0 addr=c002 hits=60 value=0 last=1' '$work/wrw2.out' && grep -Eq '^memcb-watch kind=2 scope=0 addr=c002 hits=60 value=0 last=1' '$work/wrw2-box.out'"
+
+nat wrrc t --frames 120 --press 7:60:200 --dump-domain CartRAM "$work/wrrc.cart"
+nat wrr t --frames 120 --press 7:60:200 --dump-domain WRAM "$work/wrr.wram" --dump-domain CartRAM "$work/wrr.cart" --memwatch read:0:0xC000 --memreplace read:0:0xC000:0
+box wrr-box t --frames 120 --press 7:60:200 --dump-domain CartRAM "$work/wrr-box.cart" --memwatch read:0:0xC000 --memreplace read:0:0xC000:0
+check "watch:replace-read" "every C000 read answered with 0 while A is held: the program's own copy of the buttons to cartridge memory at A000 stays 0 against the control's $(python3 -c "print(open('$work/wrrc.cart','rb').read()[0])"), and its padSeen (kept through a register, never re-read) still sees A ($(r "$work/wrr.wram" padSeen)); sandbox the same" \
+	sh -c "[ \"\$(python3 -c \"print(open('$work/wrr.cart','rb').read()[0])\")\" = 0 ] && [ \"\$(python3 -c \"print(open('$work/wrrc.cart','rb').read()[0])\")\" = 1 ] && [ '$(r "$work/wrr.wram" padSeen)' = 1 ] && cmp -s '$work/wrr.cart' '$work/wrr-box.cart'"
+
+nat wpc t --frames 60 --memwatch exec:0:0x150 --memwatch read:0:0xC000 --memwatch write:0:0xC002
+box wpc-box t --frames 60 --memwatch exec:0:0x150 --memwatch read:0:0xC000 --memwatch write:0:0xC002
+check "watch:pc" "each hit says which instruction made it (GetMemoryCallbackPc): the execute hit's own address (0150), the last C002 write from INC (HL) at 01E5, the last C000 read from LD A,(\$C000) at 0231 (the pitch read, last each frame) - native and sandbox" \
+	sh -c "grep -Eq '^memcb-watch kind=0 scope=0 addr=150 hits=1 .*lastpc=150' '$work/wpc.out' && grep -Eq '^memcb-watch kind=1 scope=0 addr=c000 hits=[0-9]+ .*lastpc=231' '$work/wpc.out' && grep -Eq '^memcb-watch kind=2 scope=0 addr=c002 hits=60 .*lastpc=1e5' '$work/wpc.out' && grep -Eq '^memcb-watch kind=1 scope=0 addr=c000 hits=[0-9]+ .*lastpc=231' '$work/wpc-box.out' && grep -Eq '^memcb-watch kind=2 scope=0 addr=c002 hits=60 .*lastpc=1e5' '$work/wpc-box.out'"
+
+nat dis0 t --frames 60 --disassemble 0:0x150:8
+box dis0-box t --frames 60 --disassemble 0:0x150:8
+nat dis1 t --frames 60 --disassemble 0:0x1C0:3
+grep '^disasm' "$work/dis0.out" > "$work/dis0.lines"; grep '^disasm' "$work/dis0-box.out" > "$work/dis0-box.lines"
+check "disasm:basic" "the debugger's disassembly: from 0150 the test program's own start (DI; LD SP,\$FFFE; XOR A,A; LD (\$C000),A ...), each line's length stepping to the next instruction, and the CB page at 01C0 (SWAP A; LD B,A; LD A,\$10) - native and sandbox the same lines" \
+	sh -c "[ \"\$(cat '$work/dis0.lines')\" = \"\$(printf 'disasm 0150 1 DI\ndisasm 0151 3 LD SP,\$FFFE\ndisasm 0154 1 XOR A,A\ndisasm 0155 3 LD (\$C000),A\ndisasm 0158 3 LD (\$C001),A\ndisasm 015b 3 LD (\$C002),A\ndisasm 015e 3 LD (\$C003),A\ndisasm 0161 3 LD (\$C004),A')\" ] && cmp -s '$work/dis0.lines' '$work/dis0-box.lines' && grep -q '^disasm 01c0 2 SWAP A' '$work/dis1.out' && grep -q '^disasm 01c2 1 LD B,A' '$work/dis1.out' && grep -q '^disasm 01c3 2 LD A,\$10' '$work/dis1.out'"
+
 # ------------------------------------------------- what is refused
 mkdir -p "$work/none"
 printf '{"game":[]}' > "$work/none/slots"; printf '{}' > "$work/none/settings"
@@ -538,8 +684,14 @@ if [ -n "$chimera_root" ] && [ -x "$runner" ] && [ -f "$package" ]; then
 		--check-turbo-states 100,200,300 > "$work/turbo.log" 2>&1 || rc=$?
 	"$runner" --project "$work/sproj/sgb.chimeraProject" "$package" --files "$work/sproj" \
 		--check-turbo-states 100,200,300 >> "$work/turbo.log" 2>&1 || rc=$?
-	check "engine:turbo-states" "states stored at frames 100, 200 and 300 of the test program, on the Game Boy and on the Super Game Boy, run without drawing are the ones stored drawing them: $(grep -c ': the same' "$work/turbo.log") of 6 the same$(sed -n 's/^turbo-states   0x[0-9a-f]*, [^:]*: //p' "$work/turbo.log" | sort -u | paste -sd ';' | sed 's/^./; differs in &/')" \
-		[ "$rc" -eq 0 ]
+	if grep -q "unexpected argument: --check-turbo-states" "$work/turbo.log"; then
+		# this runner predates upstream's check (CSX's engine as synced
+		# here has no --check-turbo-states); the leg runs where chimera-run has it
+		report "engine:turbo-states" SKIP "this chimera-run has no --check-turbo-states; the check runs on upstream's runner in CI"
+	else
+		check "engine:turbo-states" "states stored at frames 100, 200 and 300 of the test program, on the Game Boy and on the Super Game Boy, run without drawing are the ones stored drawing them: $(grep -c ': the same' "$work/turbo.log") of 6 the same$(sed -n 's/^turbo-states   0x[0-9a-f]*, [^:]*: //p' "$work/turbo.log" | sort -u | paste -sd ';' | sed 's/^./; differs in &/')" \
+			[ "$rc" -eq 0 ]
+	fi
 else
 	report "engine:project" SKIP "needs CHIMERA_ROOT with build/dll/chimera-run and build/Cores/gambatte.chimeraCore"
 	report "engine:input-polls" SKIP "needs CHIMERA_ROOT with build/dll/chimera-run and build/Cores/gambatte.chimeraCore"

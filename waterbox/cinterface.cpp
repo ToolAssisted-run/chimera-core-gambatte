@@ -92,6 +92,8 @@ struct Player
 };
 static gambatte::GB g_gb[kMaxGb];
 static Player g_p[kMaxGb];
+static void trace_install(int player);   // defined with the trace sink below
+static void memcb_install(int player);   // defined with the memory callbacks below
 static int g_count;            // Game Boys in the machine: 1, or 2 to 4 linked
 static bool g_link;            // a Game Boy Link machine
 static bool g_sgb;
@@ -499,6 +501,8 @@ static bool load_player(int i, Model model)
 		p.loadFlags |= gambatte::GB::NO_BIOS;
 
 	g_gb[i].setInputGetter(input_getter, (void *)(intptr_t)i);
+	trace_install(i);
+	memcb_install(i);
 	const gambatte::LoadRes res = g_gb[i].load(rom, (std::size_t)size, p.loadFlags);
 	free(rom);
 	if (res != gambatte::LOADRES_OK)
@@ -662,6 +666,433 @@ static void link_frame(void)
 	}
 }
 
+// ---- CPU tracing and registers ----------------------------------------------
+// libgambatte's setTraceCallback hands each instruction's pre-execution
+// snapshot (result[1] PC, result[2] SP, result[3..10] A..L, result[11]
+// prefetched flag, result[12] packed opcode+operands, result[13] LY) to a
+// C callback with no context pointer, so each Game Boy gets its own small
+// function below. The lines go to an invisible buffer the engine drains
+// once a frame (TraceGetBuffer), as the Trace Logger window drinks it:
+// consecutive NUL-terminated strings, one per instruction, with no newline
+// of their own - the drain splits on the NUL, and a tab in a line splits
+// it into the window's two columns. Beside the hex bytes stands the
+// decoded instruction (trace_mnemonic). When the PC is prefetched result[1] is
+// already past the fetch, so the printed PC is result[1]-1 in that case,
+// the address of the instruction about to run. Buffer and counters are
+// invisible, so no savestate carries them: a load is followed by the
+// engine re-asserting the tracing flag and clearing the buffer.
+enum { kTraceBytes = 8 << 20 };
+ECL_INVISIBLE static char g_trace[kTraceBytes];
+ECL_INVISIBLE static int g_traceUsed, g_traceLines, g_traceEnabled, g_traceOverflow;
+
+// operand bytes after the opcode, by plain opcode (generated from the
+// SM83 operand-length rule: d8/a8/r8 = 1, d16/a16 = 2; the CB row is
+// handled by the CB special case in trace_line)
+static const uint8_t kOpLen[256] = {
+	0,2,0,0,0,0,1,0,2,0,0,0,0,0,1,0, // 0x00
+	0,2,0,0,0,0,1,0,1,0,0,0,0,0,1,0, // 0x10
+	1,2,0,0,0,0,1,0,1,0,0,0,0,0,1,0, // 0x20
+	1,2,0,0,0,0,1,0,1,0,0,0,0,0,1,0, // 0x30
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, // 0x40
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, // 0x50
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, // 0x60
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, // 0x70
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, // 0x80
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, // 0x90
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, // 0xA0
+	0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, // 0xB0
+	0,0,2,2,2,0,1,0,0,0,2,1,2,2,1,0, // 0xC0
+	0,0,2,0,2,0,1,0,0,0,2,0,2,0,1,0, // 0xD0
+	1,0,0,0,0,0,1,0,1,0,2,0,0,0,1,0, // 0xE0
+	1,0,0,0,0,0,1,0,1,0,2,0,0,0,1,0, // 0xF0
+};
+
+// A trace line is fixed-width hex with no padding to compute, so it is
+// written directly: snprintf per instruction measured roughly twelve
+// times the untraced frame time on the test program, which is past the
+// point where the format's cost is the tracing itself.
+static char *trace_hex(char *out, unsigned value, int digits)
+{
+	static const char hexd[] = "0123456789ABCDEF";
+	for (int i = digits - 1; i >= 0; i--)
+		*out++ = hexd[(value >> (i * 4)) & 0xF];
+	return out;
+}
+
+static char *trace_puts(char *out, const char *s)
+{
+	while (*s)
+		*out++ = *s++;
+	return out;
+}
+
+// The mnemonic beside the hex: pure decoding of the opcode and its
+// operand bytes (which the OP column already showed), from the
+// opcode's bit patterns - no memory reads, no emulator state. JR
+// shows the absolute target; ADD SP,r8 and LD HL,SP+r8 the signed
+// offset; the opcodes with no instruction read as DB $xx.
+static const char *const kSm83Reg[8] = { "B", "C", "D", "E", "H", "L", "(HL)", "A" };
+static const char *const kSm83Pair[4] = { "BC", "DE", "HL", "SP" };
+static const char *const kSm83Pair2[4] = { "BC", "DE", "HL", "AF" };
+static const char *const kSm83Cond[4] = { "NZ", "Z", "NC", "C" };
+static const char *const kSm83Alu[8] = { "ADD", "ADC", "SUB", "SBC", "AND", "XOR", "OR", "CP" };
+static const char *const kSm83Rot[8] = { "RLC", "RRC", "RL", "RR", "SLA", "SRA", "SWAP", "SRL" };
+
+static char *trace_d8(char *o, unsigned v) { *o++ = '$'; return trace_hex(o, v, 2); }
+static char *trace_d16(char *o, unsigned lo, unsigned hi) { *o++ = '$'; return trace_hex(o, lo | hi << 8, 4); }
+
+static char *trace_dec(char *o, unsigned v)
+{
+	char tmp[4];
+	int n = 0;
+	do { tmp[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+	while (n)
+		*o++ = tmp[--n];
+	return o;
+}
+
+static char *trace_signed(char *o, unsigned byte)
+{
+	const int v = byte < 128 ? (int)byte : (int)byte - 256;
+	*o++ = v < 0 ? '-' : '+';
+	return trace_dec(o, v < 0 ? (unsigned)-v : (unsigned)v);
+}
+
+static char *trace_mnemonic(char *o, unsigned pc, unsigned op, unsigned first, unsigned second)
+{
+	if (op == 0xCB)
+	{
+		const unsigned b = first, r = b & 7, bit = (b >> 3) & 7;
+		if (b >> 6 == 0)
+		{
+			o = trace_puts(o, kSm83Rot[bit]);
+			*o++ = ' ';
+			return trace_puts(o, kSm83Reg[r]);
+		}
+		o = trace_puts(o, b >> 6 == 1 ? "BIT " : b >> 6 == 2 ? "RES " : "SET ");
+		*o++ = (char)('0' + bit);
+		*o++ = ',';
+		return trace_puts(o, kSm83Reg[r]);
+	}
+	switch (op)
+	{
+	case 0x00: return trace_puts(o, "NOP");
+	case 0x10: return trace_puts(o, "STOP");
+	case 0x76: return trace_puts(o, "HALT");
+	case 0x07: return trace_puts(o, "RLCA");
+	case 0x0F: return trace_puts(o, "RRCA");
+	case 0x17: return trace_puts(o, "RLA");
+	case 0x1F: return trace_puts(o, "RRA");
+	case 0x27: return trace_puts(o, "DAA");
+	case 0x2F: return trace_puts(o, "CPL");
+	case 0x37: return trace_puts(o, "SCF");
+	case 0x3F: return trace_puts(o, "CCF");
+	case 0x02: return trace_puts(o, "LD (BC),A");
+	case 0x12: return trace_puts(o, "LD (DE),A");
+	case 0x22: return trace_puts(o, "LD (HL+),A");
+	case 0x32: return trace_puts(o, "LD (HL-),A");
+	case 0x0A: return trace_puts(o, "LD A,(BC)");
+	case 0x1A: return trace_puts(o, "LD A,(DE)");
+	case 0x2A: return trace_puts(o, "LD A,(HL+)");
+	case 0x3A: return trace_puts(o, "LD A,(HL-)");
+	case 0x08: o = trace_puts(o, "LD ("); o = trace_d16(o, first, second); return trace_puts(o, "),SP");
+	case 0x18:
+	{
+		const int rel = first < 128 ? (int)first : (int)first - 256;
+		o = trace_puts(o, "JR ");
+		*o++ = '$';
+		return trace_hex(o, (pc + 2 + rel) & 0xFFFF, 4);
+	}
+	case 0xC3: o = trace_puts(o, "JP "); return trace_d16(o, first, second);
+	case 0xE9: return trace_puts(o, "JP HL");
+	case 0xCD: o = trace_puts(o, "CALL "); return trace_d16(o, first, second);
+	case 0xC9: return trace_puts(o, "RET");
+	case 0xD9: return trace_puts(o, "RETI");
+	case 0xE0: o = trace_puts(o, "LDH ("); o = trace_d8(o, first); return trace_puts(o, "),A");
+	case 0xF0: o = trace_puts(o, "LDH A,("); o = trace_d8(o, first); return trace_puts(o, ")");
+	case 0xE2: return trace_puts(o, "LDH (C),A");
+	case 0xF2: return trace_puts(o, "LDH A,(C)");
+	case 0xEA: o = trace_puts(o, "LD ("); o = trace_d16(o, first, second); return trace_puts(o, "),A");
+	case 0xFA: o = trace_puts(o, "LD A,("); o = trace_d16(o, first, second); return trace_puts(o, ")");
+	case 0xE8: o = trace_puts(o, "ADD SP,"); return trace_signed(o, first);
+	case 0xF8: o = trace_puts(o, "LD HL,SP"); return trace_signed(o, first);
+	case 0xF9: return trace_puts(o, "LD SP,HL");
+	case 0xF3: return trace_puts(o, "DI");
+	case 0xFB: return trace_puts(o, "EI");
+	default: break;
+	}
+	if ((op & 0xC0) == 0x40)
+	{
+		o = trace_puts(o, "LD ");
+		o = trace_puts(o, kSm83Reg[(op >> 3) & 7]);
+		*o++ = ',';
+		return trace_puts(o, kSm83Reg[op & 7]);
+	}
+	if ((op & 0xC0) == 0x80)
+	{
+		const unsigned a = (op >> 3) & 7;
+		o = trace_puts(o, kSm83Alu[a]);
+		*o++ = ' ';
+		if (a != 7) // CP leaves A implicit
+		{
+			*o++ = 'A';
+			*o++ = ',';
+		}
+		return trace_puts(o, kSm83Reg[op & 7]);
+	}
+	if ((op & 0xC7) == 0x06)
+	{
+		o = trace_puts(o, "LD ");
+		o = trace_puts(o, kSm83Reg[(op >> 3) & 7]);
+		*o++ = ',';
+		return trace_d8(o, first);
+	}
+	if ((op & 0xC7) == 0x04 || (op & 0xC7) == 0x05)
+	{
+		o = trace_puts(o, (op & 0xC7) == 0x04 ? "INC " : "DEC ");
+		return trace_puts(o, kSm83Reg[(op >> 3) & 7]);
+	}
+	if ((op & 0xCF) == 0x01 || (op & 0xCF) == 0x03 || (op & 0xCF) == 0x0B || (op & 0xCF) == 0x09)
+	{
+		if ((op & 0xCF) == 0x01)
+		{
+			o = trace_puts(o, "LD ");
+			o = trace_puts(o, kSm83Pair[(op >> 4) & 3]);
+			*o++ = ',';
+			return trace_d16(o, first, second);
+		}
+		o = trace_puts(o, (op & 0xCF) == 0x09 ? "ADD HL," : (op & 0xCF) == 0x03 ? "INC " : "DEC ");
+		return trace_puts(o, kSm83Pair[(op >> 4) & 3]);
+	}
+	if ((op & 0xE7) == 0x20)
+	{
+		const int rel = first < 128 ? (int)first : (int)first - 256;
+		o = trace_puts(o, "JR ");
+		o = trace_puts(o, kSm83Cond[(op >> 3) & 3]);
+		*o++ = ',';
+		*o++ = '$';
+		return trace_hex(o, (pc + 2 + rel) & 0xFFFF, 4);
+	}
+	if ((op & 0xE7) == 0xC0)
+	{
+		o = trace_puts(o, "RET ");
+		return trace_puts(o, kSm83Cond[(op >> 3) & 3]);
+	}
+	if ((op & 0xCF) == 0xC1 || (op & 0xCF) == 0xC5)
+	{
+		o = trace_puts(o, (op & 0xCF) == 0xC1 ? "POP " : "PUSH ");
+		return trace_puts(o, kSm83Pair2[(op >> 4) & 3]);
+	}
+	if ((op & 0xE7) == 0xC2 || (op & 0xE7) == 0xC4)
+	{
+		o = trace_puts(o, (op & 0xE7) == 0xC2 ? "JP " : "CALL ");
+		o = trace_puts(o, kSm83Cond[(op >> 3) & 3]);
+		*o++ = ',';
+		return trace_d16(o, first, second);
+	}
+	if ((op & 0xC7) == 0xC7)
+	{
+		o = trace_puts(o, "RST ");
+		return trace_d8(o, op & 0x38);
+	}
+	if ((op & 0xC7) == 0xC6)
+	{
+		const unsigned a = (op >> 3) & 7;
+		o = trace_puts(o, kSm83Alu[a]);
+		*o++ = ' ';
+		if (a != 7)
+		{
+			*o++ = 'A';
+			*o++ = ',';
+		}
+		return trace_d8(o, first);
+	}
+	o = trace_puts(o, "DB ");
+	return trace_d8(o, op);
+}
+
+static void trace_line(int player, const unsigned *r)
+{
+	const unsigned op = r[12];
+	const unsigned opcode = op >> 16;
+	// result[12] packs operandHigh in bits 8..15 and operandLow below it.
+	// libgambatte reads a 16-bit operand's low byte first into the slot it
+	// calls operandHigh and its high byte second into operandLow, and a
+	// one-byte operand (and the CB prefix's second byte) into operandHigh,
+	// so printing the high slot first is the order the bytes sit in memory.
+	// Instructions that read no operand leave both slots holding their
+	// predecessor's bytes; the length table keeps the OP column honest.
+	const unsigned first = (op >> 8) & 0xFF;
+	const unsigned second = op & 0xFF;
+	const int oplen = opcode == 0xCB ? 1 : kOpLen[opcode & 0xFF];
+	// result[1] is pc before the opcode fetch; when prefetched_ is set the
+	// opcode was already fetched (pc is one past it), hence the -1 there
+	const unsigned pc = (r[1] - (r[11] ? 1 : 0)) & 0xFFFF;
+	// the longest line: "P4 PC:FFFF  OP:FF FF FF  LD ($FFFF),SP" then the
+	// register state
+	char line[128];
+	char *o = line;
+	if (g_link)
+	{
+		o = trace_puts(o, "P");
+		*o++ = (char)('1' + player);
+		o = trace_puts(o, " ");
+	}
+	o = trace_puts(o, "PC:");
+	o = trace_hex(o, pc, 4);
+	o = trace_puts(o, "  OP:");
+	o = trace_hex(o, opcode, 2);
+	if (oplen >= 1)
+	{
+		*o++ = ' ';
+		o = trace_hex(o, first, 2);
+	}
+	if (oplen >= 2)
+	{
+		*o++ = ' ';
+		o = trace_hex(o, second, 2);
+	}
+	o = trace_puts(o, "  ");
+	o = trace_mnemonic(o, pc, opcode, first, second);
+	o = trace_puts(o, "\tAF:");
+	o = trace_hex(o, r[3], 2);
+	o = trace_hex(o, r[8], 2);
+	o = trace_puts(o, " BC:");
+	o = trace_hex(o, r[4], 2);
+	o = trace_hex(o, r[5], 2);
+	o = trace_puts(o, " DE:");
+	o = trace_hex(o, r[6], 2);
+	o = trace_hex(o, r[7], 2);
+	o = trace_puts(o, " HL:");
+	o = trace_hex(o, r[9], 2);
+	o = trace_hex(o, r[10], 2);
+	o = trace_puts(o, " SP:");
+	o = trace_hex(o, r[2], 4);
+	o = trace_puts(o, " LY:");
+	o = trace_hex(o, r[13], 2);
+	const int n = (int)(o - line);
+	// one NUL-terminated record a line; on overflow stop appending and
+	// leave the flag for the frontend to report (the engine reads it
+	// before it clears the buffer on the drain)
+	if (g_traceUsed + n + 1 > kTraceBytes)
+	{
+		g_traceOverflow = 1;
+		return;
+	}
+	memcpy(g_trace + g_traceUsed, line, n);
+	g_traceUsed += n;
+	g_trace[g_traceUsed++] = '\0';
+	g_traceLines++;
+}
+
+template<int P> static void trace_cb(void *v) { trace_line(P, (const unsigned *)v); }
+static void (*const kTraceCbs[kMaxGb])(void *) = {
+	trace_cb<0>, trace_cb<1>, trace_cb<2>, trace_cb<3>,
+};
+
+static void trace_clear_buffer(void)
+{
+	g_traceUsed = g_traceLines = g_traceOverflow = 0;
+	g_trace[0] = '\0';
+}
+
+static void trace_install(int player)
+{
+	g_gb[player].setTraceCallback(g_traceEnabled ? kTraceCbs[player] : nullptr);
+}
+
+static void trace_install_all(void)
+{
+	for (int i = 0; i < kMaxGb; i++)
+		trace_install(i);
+}
+
+// ---- memory callbacks (breakpoints and watchpoints) -----------------------
+// The engine hands the guest address of its callback slot 4 over with
+// SetMemoryCallback (before Init, as it probes the scopes there too -
+// the scope count therefore comes from the Model setting until Init has
+// run, and the two agree). Kinds: 0 an instruction about to run, 1 a
+// read, 2 a write, of one Game Boy's system bus (its scope). Hits carry
+// the access's byte value with size 1 (0 for an instruction), and for
+// kinds 1 and 2 the engine's answer may replace that byte before the
+// machine reads or writes it (patches/0001 widens libgambatte's
+// callback to carry the value and the replacement slot;
+// GetMemoryCallbackReplaceable offers bits 1 and 2). The watch table
+// and the callback address are invisible, so a savestate carries none
+// of them and watches survive a
+// load in the same session, as the engine promises. One known wrinkle:
+// LDH A,(a8) and LDH A,(C) read through libgambatte's fast IO path,
+// whose callback gets the $FF00-relative offset instead of the bus
+// address, so a read watch on an IO register misses those reads (and a
+// watch on the offset in ROM would see them); every other access
+// reports its bus address.
+enum { kWatchKinds = 3, kWatchMax = 64 };
+ECL_INVISIBLE static uint64_t g_memCallback;
+ECL_INVISIBLE static uint64_t g_memPc;
+ECL_INVISIBLE static uint16_t g_watchAddr[kWatchKinds][kMaxGb][kWatchMax];
+ECL_INVISIBLE static uint8_t g_watchCount[kWatchKinds][kMaxGb];
+ECL_INVISIBLE static bool g_watchAny[kWatchKinds][kMaxGb];
+
+static int memcb_scope_count()
+{
+	if (g_count > 0)
+		return g_count;
+	char v[16] = "";
+	setting_str("model", v, sizeof v);
+	return !strcmp(v, "LINK2") ? 2 : !strcmp(v, "LINK3") ? 3 : !strcmp(v, "LINK4") ? 4 : 1;
+}
+
+typedef uintptr_t (*MemCall)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+
+static void memcb_hit(int player, int kind, unsigned address, unsigned value, unsigned *replacement, unsigned instrPc)
+{
+	if (!g_memCallback)
+		return;
+	if (!g_watchAny[kind][player])
+	{
+		bool found = false;
+		for (int i = 0; i < g_watchCount[kind][player]; i++)
+			if (g_watchAddr[kind][player][i] == address)
+			{
+				found = true;
+				break;
+			}
+		if (!found)
+			return;
+	}
+	g_memPc = instrPc;
+	uint64_t rv = value;
+	const uintptr_t ret = ((MemCall)g_memCallback)(kind, player, address, value, 1,
+	                                               replacement ? (uintptr_t)&rv : 0);
+	if (replacement && ret)
+		*replacement = (unsigned)rv;
+}
+
+template<int P, int K> static void memcb_hook(int32_t address, int64_t, unsigned value, unsigned *replacement, unsigned instrPc)
+{
+	memcb_hit(P, K, (unsigned)address, value, replacement, instrPc);
+}
+
+static void (*const kMemCbs[kMaxGb][kWatchKinds])(int32_t, int64_t, unsigned, unsigned *, unsigned) = {
+	{ memcb_hook<0, 0>, memcb_hook<0, 1>, memcb_hook<0, 2> },
+	{ memcb_hook<1, 0>, memcb_hook<1, 1>, memcb_hook<1, 2> },
+	{ memcb_hook<2, 0>, memcb_hook<2, 1>, memcb_hook<2, 2> },
+	{ memcb_hook<3, 0>, memcb_hook<3, 1>, memcb_hook<3, 2> },
+};
+
+static void memcb_install(int player)
+{
+	g_gb[player].setExecCallback(g_watchAny[0][player] || g_watchCount[0][player] ? kMemCbs[player][0] : nullptr);
+	g_gb[player].setReadCallback(g_watchAny[1][player] || g_watchCount[1][player] ? kMemCbs[player][1] : nullptr);
+	g_gb[player].setWriteCallback(g_watchAny[2][player] || g_watchCount[2][player] ? kMemCbs[player][2] : nullptr);
+}
+
+static void memcb_install_all()
+{
+	for (int i = 0; i < kMaxGb; i++)
+		memcb_install(i);
+}
+
 // ---- Chimera's calls -----------------------------------------------------------
 extern "C" {
 
@@ -791,7 +1222,11 @@ ECL_EXPORT void FrameAdvance(uint64_t packed)
 	// Power: pressed, a console starts again from power-on
 	for (int i = 0; i < g_count; i++)
 		if (pressed(g_link ? kLinkPower + i : (int)kPower, g_p[i].powerWasHeld))
+		{
 			g_gb[i].reset(stall_samples(g_p[i].loadFlags));
+			trace_install(i);
+			memcb_install(i);
+		}
 	set_controls();
 
 	if (g_link)
@@ -929,6 +1364,42 @@ ECL_EXPORT void PokeBus(int32_t bus, int32_t addr, int32_t value)
 		g_gb[bus].externalWrite((unsigned short)addr, (unsigned char)value);
 }
 
+// Disassembly for the debugger: the same decoding the trace prints,
+// of the bytes the bus holds at an address (peeked, so looking changes
+// nothing). The text goes into an invisible buffer rewritten by every
+// call; the length is the instruction's byte count. A bus the machine
+// does not have, or an address off the bus, answers null / -1.
+ECL_INVISIBLE static char g_disasm[64];
+
+static int disasm_op(int32_t bus, int32_t addr, unsigned *op, unsigned *first, unsigned *second, int *oplen)
+{
+	if (bus < 0 || bus >= g_count || addr < 0 || addr >= 0x10000)
+		return -1;
+	*op = g_gb[bus].externalRead((unsigned short)addr);
+	*oplen = *op == 0xCB ? 1 : kOpLen[*op];
+	*first = *oplen >= 1 ? g_gb[bus].externalRead((unsigned short)(addr + 1)) : 0;
+	*second = *oplen >= 2 ? g_gb[bus].externalRead((unsigned short)(addr + 2)) : 0;
+	return 1 + *oplen;
+}
+
+ECL_EXPORT const char *Disassemble(int32_t bus, int32_t addr)
+{
+	unsigned op, first, second;
+	int oplen;
+	if (disasm_op(bus, addr, &op, &first, &second, &oplen) < 0)
+		return nullptr;
+	char *end = trace_mnemonic(g_disasm, (unsigned)addr, op, first, second);
+	*end = '\0';
+	return g_disasm;
+}
+
+ECL_EXPORT int32_t GetDisassemblyLength(int32_t bus, int32_t addr)
+{
+	unsigned op, first, second;
+	int oplen;
+	return disasm_op(bus, addr, &op, &first, &second, &oplen);
+}
+
 // Export Save Data: each cartridge's battery-backed memory, and after it the
 // clock's registers for a cartridge with a clock, as Gambatte lays them
 // out: the game's name with .sav, and on a link machine "P2 " before it.
@@ -984,6 +1455,167 @@ ECL_EXPORT const uint8_t *GetSaveDataFileBuffer(int32_t i)
 		return nullptr;
 	g_gb[p].saveSavedata((char *)g_saveBuf);
 	return g_saveBuf;
+}
+
+// The trace sink, for the engine's Trace Logger (kit.trace): enabling
+// installs the callbacks (and so switches libgambatte to its traced path);
+// the engine drains the buffer once a frame and clears it.
+ECL_EXPORT void TraceSetEnabled(int32_t on)
+{
+	g_traceEnabled = on ? 1 : 0;
+	if (!on)
+		trace_clear_buffer();
+	trace_install_all();
+}
+ECL_EXPORT int32_t TraceGetLineCount(void) { return g_traceLines; }
+ECL_EXPORT int32_t TraceGetUsedBytes(void) { return g_traceUsed; }
+ECL_EXPORT const char *TraceGetBuffer(void) { return g_trace; }
+ECL_EXPORT void TraceClear(void) { trace_clear_buffer(); }
+ECL_EXPORT int32_t TraceGetOverflow(void) { return g_traceOverflow; }
+ECL_EXPORT const char *TraceGetHeader(void) { return "Game Boy: PC, opcode | AF, BC, DE, HL, SP, LY"; }
+
+// The registers, from libgambatte's getRegs (PC, SP, A, B, C, D, E, F, H, L):
+// the eight 8-bit ones first, then SP and PC, P1..P4 in turn on a link machine.
+enum { kRegsEach = 10 };
+static const char *const kRegNames[kRegsEach] = { "A", "F", "B", "C", "D", "E", "H", "L", "SP", "PC" };
+static char g_regNames[kMaxGb * kRegsEach][24];
+
+ECL_EXPORT int32_t GetRegisterCount(void) { return g_count * kRegsEach; }
+ECL_EXPORT const char *GetRegisterName(int32_t i)
+{
+	if (i < 0 || i >= g_count * kRegsEach)
+		return "";
+	if (!g_link)
+		return kRegNames[i];
+	snprintf(g_regNames[i], sizeof g_regNames[i], "P%d %s", i / kRegsEach + 1, kRegNames[i % kRegsEach]);
+	return g_regNames[i];
+}
+ECL_EXPORT int32_t GetRegisterBits(int32_t i)
+{
+	if (i < 0 || i >= g_count * kRegsEach)
+		return 0;
+	return i % kRegsEach >= 8 ? 16 : 8;
+}
+ECL_EXPORT int64_t GetRegisterValue(int32_t i)
+{
+	if (i < 0 || i >= g_count * kRegsEach)
+		return 0;
+	int r[10];
+	g_gb[i / kRegsEach].getRegs(r);
+	switch (i % kRegsEach)
+	{
+	case 8: return r[1];    // SP
+	case 9: return r[0];    // PC
+	default: return r[i % kRegsEach + 2];
+	}
+}
+// The engine and miniBox's kit.registers both call this as a void function
+// and decide from its presence whether writing is supported at all; an
+// out-of-range index (which the engine does not send) writes nothing.
+ECL_EXPORT void SetRegisterValue(int32_t i, int64_t value)
+{
+	if (i < 0 || i >= g_count * kRegsEach)
+		return;
+	int r[10];
+	gambatte::GB &gb = g_gb[i / kRegsEach];
+	gb.getRegs(r);
+	switch (i % kRegsEach)
+	{
+	case 8: r[1] = value; break;
+	case 9: r[0] = value; break;
+	default: r[i % kRegsEach + 2] = value; break;
+	}
+	gb.setRegs(r);
+}
+ECL_EXPORT int64_t GetExecutedCycles(void)
+{
+	return g_count ? (int64_t)g_gb[0].timeNow() * 2 : 0;
+}
+
+// The memory callbacks: the scopes the engine can watch (one system bus
+// a Game Boy, the main one first), the slot-4 callback address it hands
+// over, and the watch table itself. AddMemoryWatch answers 1 when it
+// took the watch, 0 when it cannot (a kind or scope it lacks, an address
+// outside the bus, or the table full); watches are taken between frames.
+static char g_scopeNames[128];
+
+ECL_EXPORT const char *GetMemoryCallbackScopes(void)
+{
+	const int n = memcb_scope_count();
+	g_scopeNames[0] = '\0';
+	for (int i = 0; i < n; i++)
+	{
+		char one[24];
+		snprintf(one, sizeof one, "%s", n == 1 ? "System Bus" : "");
+		if (n > 1)
+			snprintf(one, sizeof one, "P%d System Bus", i + 1);
+		snprintf(g_scopeNames + strlen(g_scopeNames), sizeof g_scopeNames - strlen(g_scopeNames),
+			"%s%s", i ? "\n" : "", one);
+	}
+	return g_scopeNames;
+}
+
+ECL_EXPORT void SetMemoryCallback(uint64_t fn)
+{
+	g_memCallback = fn;
+}
+
+ECL_EXPORT int32_t AddMemoryWatch(int32_t kind, int32_t scope, uint64_t address)
+{
+	if (kind < 0 || kind >= kWatchKinds || scope < 0 || scope >= memcb_scope_count())
+		return 0;
+	if (address == UINT64_MAX)
+	{
+		g_watchAny[kind][scope] = true;
+		memcb_install_all();
+		return 1;
+	}
+	if (address > 0xFFFF)
+		return 0;
+	uint8_t &count = g_watchCount[kind][scope];
+	for (int i = 0; i < count; i++)
+		if (g_watchAddr[kind][scope][i] == address)
+			return 1;
+	if (count >= kWatchMax)
+		return 0;
+	g_watchAddr[kind][scope][count++] = (uint16_t)address;
+	memcb_install_all();
+	return 1;
+}
+
+ECL_EXPORT void RemoveMemoryWatch(int32_t kind, int32_t scope, uint64_t address)
+{
+	if (kind < 0 || kind >= kWatchKinds || scope < 0 || scope >= memcb_scope_count())
+		return;
+	if (address == UINT64_MAX)
+	{
+		g_watchAny[kind][scope] = false;
+		memcb_install_all();
+		return;
+	}
+	uint8_t &count = g_watchCount[kind][scope];
+	for (int i = 0; i < count; i++)
+		if (g_watchAddr[kind][scope][i] == address)
+		{
+			g_watchAddr[kind][scope][i] = g_watchAddr[kind][scope][--count];
+			break;
+		}
+	memcb_install_all();
+}
+
+ECL_EXPORT int32_t GetMemoryCallbackReplaceable(void)
+{
+	return (1 << 1) | (1 << 2);
+}
+
+// The address of the instruction making the access being reported: the
+// value above, set before each call (for an instruction, its own). The
+// snapshot is the CPU's per-instruction PC, so an access with no
+// instruction of its own (an interrupt's stack pushes) reads as the
+// previous instruction's address.
+ECL_EXPORT const uint64_t *GetMemoryCallbackPc(void)
+{
+	return &g_memPc;
 }
 
 } // extern "C"

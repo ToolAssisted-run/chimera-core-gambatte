@@ -28,7 +28,11 @@ design log, with what was decided, why, and what was measured.
   and is what Chimera's engine calls. It also defines `time()`. For a link
   machine it runs up to four libgambatte machines a few samples at a time
   and passes the link ports' bytes between them (`link_frame`,
-  `link_ports`).
+  `link_ports`). Its debugger tooling (the register and trace exports
+  beside the memory ones, from libgambatte's `getRegs`/`setRegs` and
+  `setTraceCallback`) feeds Chimera's CPU Registers panel and Trace
+  Logger; the trace buffer and its counters are invisible memory, in
+  no savestate.
 - `waterbox/waterbox.config`, `file_slots.json`, `default_keybinds.json`,
   `package-licenses.json` - what the package declares. `licenses/` holds
   the licence texts.

@@ -1,0 +1,185 @@
+diff --git a/libgambatte/include/gambatte.h b/libgambatte/include/gambatte.h
+index 195c98ae..fe43ca28 100644
+--- a/libgambatte/include/gambatte.h
++++ b/libgambatte/include/gambatte.h
+@@ -32,7 +32,15 @@ namespace gambatte {
+ 
+ enum { BG_PALETTE = 0, SP1_PALETTE = 1, SP2_PALETTE = 2 };
+ 
+-typedef void (*MemoryCallback)(int32_t address, int64_t cycleOffset);
++/* A memory access callback: the address, the cycle offset, and the
++ * access's value - the byte a read returns (0 for an execute, which has
++ * none) or the byte a write is about to write. For a read or a write the
++ * callback may also use the replacement pointer: it points at a word
++ * holding the value, and overwriting it changes the value the machine
++ * reads or writes instead. It is null for an execute. The last argument
++ * is the address of the instruction making the access (for an execute,
++ * the instruction's own). */
++typedef void (*MemoryCallback)(int32_t address, int64_t cycleOffset, unsigned value, unsigned *replacement, unsigned instrPc);
+ typedef void (*CDCallback)(int32_t addr, int32_t addrtype, int32_t flags);
+ 
+ enum eCDLog_AddrType {
+@@ -197,13 +205,16 @@ public:
+ 	/** Gets which SGB controller is in use, 0 indexed. */
+ 	unsigned getJoypadIndex();
+ 
+-	/** Sets a callback to occur immediately before every CPU read, except for opcode first byte fetches. */
++	/** Sets a callback to occur at every CPU read, except for opcode first byte fetches,
++	  * with the value read; the callback may replace it (see MemoryCallback). */
+ 	void setReadCallback(MemoryCallback);
+ 
+-	/** Sets a callback to occur immediately before every CPU write. */
++	/** Sets a callback to occur immediately before every CPU write, with the value being
++	  * written; the callback may replace it (see MemoryCallback). */
+ 	void setWriteCallback(MemoryCallback);
+ 
+-	/** Sets a callback to occur immediately before every CPU opcode (first byte) fetch. */
++	/** Sets a callback to occur immediately before every CPU opcode (first byte) fetch,
++	  * with value 0 and no replacement. */
+ 	void setExecCallback(MemoryCallback);
+ 
+ 	/** Sets a callback which enables CD Logger feedback. */
+diff --git a/libgambatte/src/cpu.cpp b/libgambatte/src/cpu.cpp
+index fee1741f..ab35fe67 100644
+--- a/libgambatte/src/cpu.cpp
++++ b/libgambatte/src/cpu.cpp
+@@ -571,6 +571,9 @@ void CPU::process(unsigned long const cycles) {
+ 				result[13] = mem_.ff_read<false>(0x44, cc());
+ 			}
+ 
++			if (callbacksActive && mem_.slowCallbacksActive())
++				mem_.setInstrPc(prefetched_ ? pc - 1 : pc);
++
+ 			if (!prefetched_) {
+ 				PC_READ_OPCODE(opcode);
+ 			} else {
+diff --git a/libgambatte/src/memory.cpp b/libgambatte/src/memory.cpp
+index 3e736688..dc98782d 100644
+--- a/libgambatte/src/memory.cpp
++++ b/libgambatte/src/memory.cpp
+@@ -60,6 +60,7 @@ Memory::Memory(Interrupter const &interrupter)
+ , cartBus_(0xFF)
+ , blanklcd_(false)
+ , haltHdmaState_(hdma_low)
++, instrPc_(0)
+ , readCallback_(0)
+ , writeCallback_(0)
+ , execCallback_(0)
+diff --git a/libgambatte/src/memory.h b/libgambatte/src/memory.h
+index e9dc8ba5..e8ecdf34 100644
+--- a/libgambatte/src/memory.h
++++ b/libgambatte/src/memory.h
+@@ -94,10 +94,15 @@ public:
+ 
+ 	template <bool callbacksActive>
+ 	unsigned ff_read(unsigned p, unsigned long cc) {
+-		if (callbacksActive && readCallback_)
+-			readCallback_(p, callbackCycleOffset(cc));
++		unsigned const value = p < 0x80 ? nontrivial_ff_read(p, cc) : ioamhram_[p + 0x100];
+ 
+-		return p < 0x80 ? nontrivial_ff_read(p, cc) : ioamhram_[p + 0x100];
++		if (callbacksActive && readCallback_) {
++			unsigned replacement = value;
++			readCallback_(p, callbackCycleOffset(cc), value, &replacement, instrPc_);
++			return replacement;
++		}
++
++		return value;
+ 	}
+ 
+ 	struct CDMapResult {
+@@ -144,10 +149,22 @@ public:
+ 
+ 	template <bool peek, bool execute, bool opcode, bool callbacksActive>
+ 	unsigned read(unsigned p, unsigned long cc) {
+-		if (!peek && callbacksActive && !execute && readCallback_)
+-			readCallback_(p, callbackCycleOffset(cc));
+-		else if (!peek && callbacksActive && execute && opcode && execCallback_)
+-			execCallback_(p, callbackCycleOffset(cc));
++		if (!peek && callbacksActive && !execute && readCallback_) {
++			/* the value first (the callback reports it and may replace
++			 * it), the callback after the read's own work is done */
++			unsigned const value = read_inner<peek, execute, opcode, callbacksActive>(p, cc);
++			unsigned replacement = value;
++			readCallback_(p, callbackCycleOffset(cc), value, &replacement, instrPc_);
++			return replacement;
++		}
++
++		return read_inner<peek, execute, opcode, callbacksActive>(p, cc);
++	}
++
++	template <bool peek, bool execute, bool opcode, bool callbacksActive>
++	unsigned read_inner(unsigned p, unsigned long cc) {
++		if (!peek && callbacksActive && execute && opcode && execCallback_)
++			execCallback_(p, callbackCycleOffset(cc), 0, nullptr, instrPc_);
+ 
+ 		if (biosMode_ && p < bios_.size() && !(p >= 0x100 && p < 0x200))
+ 			return readBios(p);
+@@ -216,32 +233,37 @@ public:
+ 		if (cart_.isMbc2() && (p >= mm_sram_begin && p < mm_wram_begin))
+ 			p &= 0xA1FF;
+ 
++		if (!poke && callbacksActive && writeCallback_) {
++			unsigned replacement = data;
++			writeCallback_(p, callbackCycleOffset(cc), data, &replacement, instrPc_);
++			data = replacement;
++		}
++
+ 		if (cart_.wmem(p >> 12))
+ 			cart_.wmem(p >> 12)[p] = data;
+ 		else
+ 			nontrivial_write(p, data, cc);
+ 
+-		if (!poke && callbacksActive) {
+-			if (writeCallback_)
+-				writeCallback_(p, callbackCycleOffset(cc));
+-
+-			if (cdCallback_ && !biosMode_) {
+-				CDMapResult map = CDMap(p);
+-				if (map.type != eCDLog_AddrType_None)
+-					cdCallback_(map.addr, map.type, eCDLog_Flags_Data);
+-			}
++		if (!poke && callbacksActive && cdCallback_ && !biosMode_) {
++			CDMapResult map = CDMap(p);
++			if (map.type != eCDLog_AddrType_None)
++				cdCallback_(map.addr, map.type, eCDLog_Flags_Data);
+ 		}
+ 	}
+ 
+ 	template <bool callbacksActive>
+ 	void ff_write(unsigned p, unsigned data, unsigned long cc) {
++		if (callbacksActive && writeCallback_) {
++			unsigned replacement = data;
++			writeCallback_(mm_io_begin + p, callbackCycleOffset(cc), data, &replacement, instrPc_);
++			data = replacement;
++		}
++
+ 		if (p - 0x80u < 0x7Fu)
+ 			ioamhram_[p + 0x100] = data;
+ 		else
+ 			nontrivial_ff_write(p, data, cc);
+ 
+-		if (callbacksActive && writeCallback_)
+-			writeCallback_(mm_io_begin + p, callbackCycleOffset(cc));
+ 		if (callbacksActive && cdCallback_ && !biosMode_) {
+ 			CDMapResult map = CDMap(mm_io_begin + p);
+ 			if (map.type != eCDLog_AddrType_None)
+@@ -263,6 +285,10 @@ public:
+ 		return sgb_.getJoypadIndex();
+ 	}
+ 
++	void setInstrPc(unsigned pc) {
++		instrPc_ = pc;
++	}
++
+ 	void setReadCallback(MemoryCallback callback) {
+ 		readCallback_ = callback;
+ 	}
+@@ -401,6 +427,7 @@ private:
+ 	bool stopped_;
+ 	enum HdmaState { hdma_low, hdma_high, hdma_requested } haltHdmaState_;
+ 
++	unsigned instrPc_;
+ 	MemoryCallback readCallback_;
+ 	MemoryCallback writeCallback_;
+ 	MemoryCallback execCallback_;

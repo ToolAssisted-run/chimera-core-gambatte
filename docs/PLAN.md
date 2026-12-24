@@ -370,6 +370,109 @@ printed with each report) and up to 8 `--dump-domain`.
 Test script: 55 passed, 0 failed, 0 skipped. The game stays in the ignored
 local folder; on CI the test is skipped.
 
+## 2026-12-10: a CPU tracer: registers and the trace (M1 to M4)
+
+The owner asked for the tracer planned in TRACING-PLAN.md, in stages: M1
+registers and cycles, M2 the trace, M3 the gate legs, M4 the documents and
+the frontend leg. It is on the local branch feature/cpu-trace (M1 and M2 in
+255265b, M3 in cdd0e82); this pull request offers it upstream, as
+the plan's M7 proposed.
+
+### What was added
+
+All in the adapter (waterbox/cinterface.cpp) and the shared gate harness;
+libgambatte is unchanged, so patches/ stays empty.
+
+- **Registers**: from libgambatte's getRegs and setRegs, ten a Game Boy (A,
+  F, B, C, D, E, H, L, SP, PC), named P1 A to P4 PC on a link machine.
+  SetRegisterValue is a void export, as the engine and miniBox's
+  kit.registers window call it: its presence is what says registers can
+  be written. GetExecutedCycles is the first Game Boy's timeNow times
+  two (dividers run at 2^21 a second, processor cycles at twice that).
+- **The trace**: libgambatte's setTraceCallback, one small callback a
+  Game Boy (the callback carries no context), into an 8 MiB invisible
+  buffer the engine drains once a frame. Each record is NUL-terminated
+  text with no newline of its own, which is the drain's contract in
+  both frontends, split by a tab into what executed and the state
+  around it. PC is the address of the instruction about to run
+  (result[1] less one when the opcode was prefetched); OP prints the
+  opcode and its operand bytes in the order they sit in memory. On
+  overflow appending stops and the flag is left for the frontend.
+- **The package** gains miniBox's kit.registers and kit.trace windows by
+  itself (add-windows.py adds them for the exports core.wbx has);
+  waterbox.config needed no window declared by hand.
+- **The runners** gained --trace-out, --trace-from, --trace-frames,
+  --trace-hold, --dump-registers and --set-register in gate-harness.h,
+  so the gate drains the trace every frame as the engine does.
+
+Two corrections to the plan came from reading the engine as built:
+SetRegisterValue returns nothing (above), and the buffer's counters are
+invisible memory too, so a savestate carries none of them (the engine
+re-asserts the tracing flag and clears the buffer after a load anyway).
+
+### Measured
+
+Tracing the test program (600 frames, the harness draining to /dev/null):
+with snprintf a traced frame took 12.3 ms against about 1 ms untraced,
+past the plan's threshold, so the formatter is a fixed-width hex writer:
+3.7 ms a frame traced natively, 17.9 ms in the sandbox (untraced 6.0 ms
+there; run-wbx overhead included). The writer's output is byte-identical
+to the snprintf version's. A single console makes about 6,600 lines a
+frame here; a LINK4 machine about 26,300, which is why the buffer is
+8 MiB and not the 1 MiB of the quickNES precedent.
+
+### Tests
+
+The gate is 61 checks: 52 passed, 0 failed, 9 skipped (the 43 before plus
+nine new: trace:available, trace:lines, trace:determinism, trace:overflow,
+trace:load, trace:link, registers:read, registers:write,
+registers:cycles). Highlights: native and sandbox traces byte for byte
+the same (65,832 lines over 10 frames; 3,949,528 over 600); every line's
+OP bytes are the ROM's own at that PC; tracing on against off changes
+no digest, register or cycle count; a LINK4 machine held 10 frames
+without a drain keeps 125,196 of 263,284 lines and sets the overflow
+flag; a state loaded into a new sandbox resumes tracing and the trace
+is the uninterrupted run's (394,572 lines); writing PC=0150 at frame 30
+restarts the test program (frame count 31 against 59); 600 frames give
+42,129,900 cycles (600 x 70,224 less the first frame's short start).
+
+Broken on purpose, each seen to fail: operand bytes swapped in the
+formatter (trace:lines: 65,582 mismatched lines); SetRegisterValue a
+no-op (registers:write); GetRegisterValue and GetExecutedCycles
+returning 0 (registers:read and registers:cycles; a whole gate run
+against that build read 47 passed, 5 failed, 9 skipped).
+
+### Where it was run
+
+- Linux (WSL2, gcc 13.3): both builds, the package, and the full gate
+  above, native and sandbox.
+- The package installed into the CSX checkout's Cores folder from the
+  same core.wbx, and the gate's engine legs passed in the headless
+  runner (the Linux build, under WSL).
+- Chimera's window, first not driven at all (no Qt window build on
+  this machine, and the CSX window had no scriptable Trace Logger),
+  then driven under CSX once CSX 1.8.1 made its Trace Logger
+  scriptable from Lua (its trace library: open, start, logtofile,
+  stop): tests/run-frontend.sh now runs against either frontend.
+  Under CSX the trace leg passes for real (394,572 lines over 60
+  frames, word for word the harness runner's trace), and the keys
+  and suggestion legs skip with their reasons (CSX's Lua has no
+  controls dump; its chimera-run --suggest takes a single game file,
+  not a project). The Qt window was still not run here.
+
+### Not done
+
+- **The window leg under Qt.** tests/run-frontend.sh reports
+  window:trace SKIP there, with the reason said: the Qt window's Lua
+  has no trace library and its tool list excludes a core's own
+  windows (issue 610; openCoreWindow is called from QML only). The
+  leg runs where the frontend scripted it (CSX, above) and skips
+  where it did not.
+- M6 (breakpoints and watchpoints) is optional and not done; M5
+  followed the next day.
+- No game was run with tracing on. The traces measured are the test
+  program's and the link test programs'.
+
 ## 2026-12-11: the picture and the drawing switch are in no state
 
 Chimera's Turbo seek runs frames without drawing them
@@ -411,3 +514,123 @@ its own repository, and every core's test script runs Chimera's check for it
   of the state, which is how that buffer was found, and is the same with
   it out.
 - **Not proved**: no game with presses, no linked game.
+
+## 2026-12-11: mnemonics in the trace (M5)
+
+The owner asked for M5 next. Each trace line's left column now reads
+'PC:....  OP:.. [operands]  <instruction>' beside the hex bytes it
+decodes (trace_mnemonic in waterbox/cinterface.cpp): pure decoding of
+the opcode and operand bytes the line already carries, from the
+opcode's bit patterns, the CB page included, no memory reads and no
+emulator state. JR shows the absolute target; ADD SP,r8 and
+LD HL,SP+r8 the signed offset; the eleven opcodes with no instruction
+read as DB $xx. The hex stays, so a line can still be checked byte for
+byte against memory.
+
+tests/check-trace.py is the same decoder written again in Python;
+the gate's trace:lines and trace:link legs run it over the traces
+instead of the inline format checks they had, so the two decoders
+check each other line by line (65,832 lines single, 65,821 linked,
+all agreeing). Broken on purpose: the NZ condition name corrupted to
+XX (21,707 mismatched lines). Traced frame time with mnemonics,
+600 frames to /dev/null: 2.15 ms native against 0.72 ms untraced in
+the same run (the hex-only writer measured 3.7 ms in its own run
+earlier; the runs are not directly comparable).
+
+M6 (breakpoints and watchpoints) remains optional and not done, as
+does publishing (M7, the owner's).
+
+## 2026-12-11: breakpoints and watchpoints, address hits (M6a)
+
+The owner asked for M6 next, as M6a (no upstream change). The core
+exports the engine's memory callback group: GetMemoryCallbackScopes
+(one system bus a Game Boy, "System Bus" alone), SetMemoryCallback
+(the slot-4 callback address, handed over before Init as the engine
+probes there - the scope count comes from the Model setting until
+Init has run, and the two agree), AddMemoryWatch and
+RemoveMemoryWatch over an invisible table (64 addresses a kind and
+scope, plus CE_ANY_ADDRESS a kind and scope; a full table or an
+unknown kind, scope or off-bus address is refused with 0, never
+silently dropped), and GetMemoryCallbackReplaceable answering 0.
+
+Hits are address hits: libgambatte's callbacks carry only the
+address, before the access, so value is 0 and size 1, and a read
+watch does not see opcode fetches (an execute watch covers those).
+The three callbacks are installed on a Game Boy only for kinds that
+scope actually watches, and cleared when the last such watch goes,
+so a session with no watches never takes the slow callback path and
+runs bit-identical (watch:determinism). The table and callback
+address are invisible: watches survive a load in the same session
+(watch:load rerecord half) and are gone in a new machine, where the
+frontend adds its breakpoints again (the session half stops at
+exactly the swap frame's count). One wrinkle, said in the code:
+LDH A,(a8) and LDH A,(C) read through libgambatte's fast IO path,
+whose callback gets the $FF00-relative offset, so a read watch on
+an IO register misses those reads. GetMemoryCallbackPc came later
+the same day (below, with M6b's patch): the CPU snaps each
+instruction's address into Memory before fetching it, and the
+callbacks carry it, so a hit can say which instruction made it.
+M6b (values for watched reads and writes, needing a numbered patch
+to gambatte-core) followed the same day; see below.
+
+The runners gained --memcb-scopes, --memwatch, --memwatch-remove
+and --memwatch-fill (tests/run-frontend.sh's harness options are
+in docs/BUILDING.md); run-wbx fetches the slot-4 address with
+wbx_get_callback_addr per host built, as the engine does, so the
+gate's legs count hits through the same crossing the frontend
+uses. Seven legs: watch:exports, watch:execute (0150 once, its
+mid-instruction neighbour never), watch:read-write (C000 read,
+C002 written exactly once a frame, value 0; read at 0150 silent
+where execute fires), watch:load, watch:full (the 65th refused,
+room made by removal), watch:any (65410 hits = traced instructions
+in 10 frames; removed at frame 6, hits stop at the 5-frame count),
+watch:determinism. Broken on purpose: matched addresses shifted
+by one (execute at 0150 then reports 0 hits and at 0152 one).
+Gate: 71 checks, 70 passed, 0 failed, 1 skipped. The frontend's
+own breakpoint windows were not driven; the engine path to them
+(slot 4, the exports above) is what the sandbox legs exercise.
+
+## 2026-12-11: values and replacement at watched memory (M6b)
+
+The owner asked for M6b next, accepting the patch it needs.
+patches/0001-memory-callback-value widens libgambatte's
+MemoryCallback to carry the access's byte value and a replacement
+slot (null for an instruction): reads report the byte read and may
+be answered with another, writes report the byte about to be
+written, before it lands, and may be replaced too.
+GetMemoryCallbackReplaceable now offers bits 1 and 2. The patch
+touches gambatte.h and memory.h only: read() computes its value
+first and fires after (so the value exists to report; the read's
+own side effects have happened by then, where M6a fired before
+them), write() and ff_write() fire before the byte lands where
+they fired after it before, ff_read() fires with its value in
+hand. The series is judged whole by apply-patches.sh, and the
+tree was reverted and re-applied through it to prove the patch
+is the whole change.
+
+Three legs: watch:value (C002 writes run 0 to 119 over 120 frames;
+C001 reads go 0 to 1 once A is held), watch:replace-write (every
+C002 write answered 0: the frame count never lands, hits still
+report the bytes tried, last=1 because each increment reads back
+the replaced 0), watch:replace-read (every C000 read answered 0
+while A is held: the cartridge copy at A000 stays 0 against the
+control's 1, while padSeen - kept through a register - still sees
+A). Native and sandbox agree in all three, replacement crossing
+slot 4 as guest memory writes from the host dispatch. No new
+break was needed for the value path, which the replace legs would
+fail at once if the replacement stopped reaching the machine
+(their WRAM and CartRAM dumps are the machine's own records).
+Gate: 74 checks, 73 passed, 0 failed, 1 skipped.
+
+GetMemoryCallbackPc followed over the same patch series (still
+0001, now four files): the CPU stores each instruction's address
+into Memory before fetching it (the prefetched case less one),
+the widened callback carries it, and the adapter sets it into
+invisible memory before calling slot 4, whose address the engine
+reads inside the callback. watch:pc proves it: the execute hit
+at 0150 reports 0150, the last C002 write reports INC (HL) at
+01E5, the last C000 read reports LD A,($C000) at 0231, native
+and sandbox. Broken on purpose: the reported PC shifted by one
+(0151, 0232, 01E6). Accesses with no instruction of their own
+(interrupt stack pushes) read as the previous instruction's
+address. Publishing (M7) remains the owner's.

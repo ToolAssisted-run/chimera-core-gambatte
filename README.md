@@ -77,7 +77,10 @@ link machine, "P2 <game>.sav" and so on); a project can start from one.
 RAM Watch and RAM Search read the work memory (WRAM), the video memory, the
 cartridge's memory, the sprite table (OAM), the high memory (HRAM), the
 cartridge's ROM, and the 64 KB the processor sees (the system bus); on a
-link machine, each Game Boy's ("P2 WRAM").
+link machine, each Game Boy's ("P2 WRAM"). The debugger tools also have
+this core's own windows: a Trace Logger that shows every instruction the
+processor executes with the register state beside it, and a CPU Registers
+window showing (and able to write) the registers.
 
 ## Building and testing
 

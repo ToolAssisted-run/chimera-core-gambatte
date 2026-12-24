@@ -11,7 +11,7 @@ tree="$root/extern/gambatte-core"
 
 # name | files (space separated), in the order the patches apply
 series='
-
+0001-memory-callback-value|libgambatte/include/gambatte.h libgambatte/src/memory.h libgambatte/src/memory.cpp libgambatte/src/cpu.cpp
 '
 
 # a patch that comes out the same is left as it is, so that a build is not
